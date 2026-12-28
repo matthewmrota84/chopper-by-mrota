@@ -28,6 +28,7 @@ target_compile_definitions(ChopperByMrota PUBLIC
 
 target_link_libraries(ChopperByMrota PRIVATE
   juce::juce_audio_utils
+          juce::juce_audio_formats
   PUBLIC
   juce::juce_recommended_config_flags
   juce::juce_recommended_warning_flags)
