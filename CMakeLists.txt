@@ -12,6 +12,9 @@ juce_add_plugin(ChopperByMrota
   PLUGIN_MANUFACTURER_CODE Mrta
   PLUGIN_CODE Chop
   FORMATS VST3
+      IS_SYNTH TRUE
+    NEEDS_MIDI_INPUT TRUE
+    VST3_CATEGORIES Instrument Sampler
   PRODUCT_NAME "Chopper by Mrota")
 
 target_sources(ChopperByMrota PRIVATE
