@@ -13,4 +13,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Chopper-by-Mrota-VST3
-          path: build/ChopperByMrota_artefacts/Release/VST3/**
+          path: build/**/Release/VST3/**
