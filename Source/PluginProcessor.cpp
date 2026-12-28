@@ -2,81 +2,97 @@
 #include "PluginEditor.h"
 
 ChopperProcessor::ChopperProcessor()
-    : AudioProcessor(BusesProperties()
-        .withInput("Input", juce::AudioChannelSet::stereo(), true)
-        .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "Parameters", createLayout())
+    : AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)) {}
+
+void ChopperProcessor::prepareToPlay(double sr, int) { hostRate = sr; }
+
+bool ChopperProcessor::isBusesLayoutSupported(const BusesLayout& l) const
 {
+    return l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo()
+        || l.getMainOutputChannelSet() == juce::AudioChannelSet::mono();
 }
 
-juce::AudioProcessorValueTreeState::ParameterLayout ChopperProcessor::createLayout()
+bool ChopperProcessor::loadSample(const juce::File& f)
 {
-    std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{"rate", 1}, "Rate",
-        juce::NormalisableRange<float>(0.1f, 20.0f, 0.01f, 0.3f), 4.0f));
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{"depth", 1}, "Depth",
-        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 100.0f));
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{"mix", 1}, "Mix",
-        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 100.0f));
-    return { params.begin(), params.end() };
+    juce::AudioFormatManager fm; fm.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(f));
+    if (!r) return false;
+    juce::AudioBuffer<float> buf((int)r->numChannels, (int)r->lengthInSamples);
+    r->read(&buf, 0, (int)r->lengthInSamples, 0, true, true);
+    const juce::ScopedLock sl(lock);
+    sampleBuffer = std::move(buf);
+    fileRate = r->sampleRate;
+    sampleName = f.getFileName();
+    samplePath = f.getFullPathName();
+    for (auto& v : voices) v.active = false;
+    return true;
 }
 
-void ChopperProcessor::prepareToPlay(double sampleRate, int)
+void ChopperProcessor::startSlice(int slice, int note)
 {
-    currentSampleRate = sampleRate;
-    phase = 0.0;
-    smoothedGain = 1.0f;
+    if (sampleBuffer.getNumSamples() == 0) return;
+    int n = juce::jmax(1, slices.load());
+    slice = ((slice % n) + n) % n;
+    double len = (double)sampleBuffer.getNumSamples() / n;
+    for (auto& v : voices) if (!v.active)
+    {
+        v.active = true; v.note = note;
+        v.pos = slice * len; v.end = v.pos + len;
+        return;
+    }
+}
+void ChopperProcessor::previewSlice(int i)
+{
+    const juce::ScopedLock sl(lock); startSlice(i, -1);
 }
 
-bool ChopperProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
-{
-    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo()
-        && layouts.getMainInputChannelSet() == juce::AudioChannelSet::stereo();
-}
-
-void ChopperProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void ChopperProcessor::processBlock(juce::AudioBuffer<float>& out, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
-    const float rate = apvts.getRawParameterValue("rate")->load();
-    const float depth = apvts.getRawParameterValue("depth")->load() / 100.0f;
-    const float mix = apvts.getRawParameterValue("mix")->load() / 100.0f;
-    const double phaseInc = rate / currentSampleRate;
-
-    for (int i = 0; i < buffer.getNumSamples(); ++i)
+    out.clear();
+    const juce::ScopedLock sl(lock);
+    for (auto m : midi)
     {
-        const float target = (phase < 0.5) ? 1.0f : (1.0f - depth);
-        smoothedGain += 0.01f * (target - smoothedGain);
-        const float gain = (1.0f - mix) + mix * smoothedGain;
-
-        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-            buffer.getWritePointer(ch)[i] *= gain;
-
-        phase += phaseInc;
-        if (phase >= 1.0) phase -= 1.0;
+        auto msg = m.getMessage();
+        if (msg.isNoteOn()) startSlice(msg.getNoteNumber() - 60, msg.getNoteNumber());
+        if (msg.isNoteOff())
+            for (auto& v : voices) if (v.note == msg.getNoteNumber()) v.active = false;
+    }
+    if (sampleBuffer.getNumSamples() == 0) return;
+    double step = fileRate / hostRate;
+    for (auto& v : voices) if (v.active)
+    {
+        for (int i = 0; i < out.getNumSamples(); ++i)
+        {
+            if (v.pos >= v.end) { v.active = false; break; }
+            int p = (int)v.pos;
+            for (int ch = 0; ch < out.getNumChannels(); ++ch)
+            {
+                int sc = juce::jmin(ch, sampleBuffer.getNumChannels() - 1);
+                out.addSample(ch, i, sampleBuffer.getSample(sc, p) * gain.load());
+            }
+            v.pos += step;
+        }
     }
 }
 
-juce::AudioProcessorEditor* ChopperProcessor::createEditor()
-{
-    return new ChopperEditor(*this);
-}
+juce::AudioProcessorEditor* ChopperProcessor::createEditor() { return new ChopperEditor(*this); }
 
-void ChopperProcessor::getStateInformation(juce::MemoryBlock& destData)
+void ChopperProcessor::getStateInformation(juce::MemoryBlock& d)
 {
-    if (auto xml = apvts.copyState().createXml())
-        copyXmlToBinary(*xml, destData);
+    juce::ValueTree t("Chopper");
+    t.setProperty("path", samplePath, nullptr);
+    t.setProperty("slices", slices.load(), nullptr);
+    if (auto xml = t.createXml()) copyXmlToBinary(*xml, d);
 }
-
-void ChopperProcessor::setStateInformation(const void* data, int sizeInBytes)
+void ChopperProcessor::setStateInformation(const void* data, int size)
 {
-    if (auto xml = getXmlFromBinary(data, sizeInBytes))
-        apvts.replaceState(juce::ValueTree::fromXml(*xml));
+    if (auto xml = getXmlFromBinary(data, size))
+    {
+        auto t = juce::ValueTree::fromXml(*xml);
+        slices.store((int)t.getProperty("slices", 16));
+        auto p = t.getProperty("path").toString();
+        if (p.isNotEmpty()) loadSample(juce::File(p));
+    }
 }
-
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
-{
-    return new ChopperProcessor();
-}
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new ChopperProcessor(); }
